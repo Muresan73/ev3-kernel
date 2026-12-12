@@ -23,7 +23,10 @@
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
+#include <linux/gpio/machine.h>
+#include <linux/of.h>
 
 #include <asm/io.h>
 #include <asm/fiq.h>
@@ -548,9 +551,9 @@ static irqreturn_t legoev3_fiq_gpio_irq_i2c_port_callback(int irq, void *port_da
  * legoev3_fiq_request_port - Requests ownership of the I2C backend for the
  *	specified port.
  * @port_id: The port identifier.
- * @sda_pin: The GPIO pin to use for the I2C data line. This GPIO should
- *	already be requested and set high by the calling code and not
- *	touched again until legoev3_fiq_release_port is called.
+ * @sda_pin: The GPIO pin to use for the I2C data line. The FIQ backend
+ *	takes over this pin and leaves it in the idle high state until
+ *	legoev3_fiq_release_port is called.
  * @scl_pin: The GPIO pin to use for the I2C clock line. Same notes apply
  *	as on the sda_pin.
  *
@@ -570,6 +573,8 @@ int legoev3_fiq_request_port(enum legoev3_input_port_id port_id, int sda_pin,
 	data = &legoev3_fiq_data->port_data[port_id];
 	legoev3_fiq_set_gpio(sda_pin, &data->gpio[FIQ_I2C_PIN_SDA]);
 	legoev3_fiq_set_gpio(scl_pin, &data->gpio[FIQ_I2C_PIN_SCL]);
+	fiq_gpio_dir_out(&data->gpio[FIQ_I2C_PIN_SDA], true);
+	fiq_gpio_dir_out(&data->gpio[FIQ_I2C_PIN_SCL], true);
 
 	ret = request_irq(legoev3_fiq_data->status_gpio_irq,
 			  legoev3_fiq_gpio_irq_i2c_port_callback,
@@ -833,6 +838,9 @@ static int legoev3_fiq_probe(struct platform_device *pdev)
 {
 	struct legoev3_fiq_data *fiq_data;
 	struct legoev3_fiq_platform_data *pdata;
+	struct gpio_desc *status_desc;
+	struct gpio_device *gdev;
+	struct device_node *np;
 	int ret;
 
 	if (legoev3_fiq_data)
@@ -864,11 +872,24 @@ static int legoev3_fiq_probe(struct platform_device *pdev)
 	fiq_data->timer_irq = pdata->timer_irq;
 	fiq_data->ehrpwm_irq = pdata->ehrpwm_irq;
 
-	ret = gpio_request(pdata->status_gpio, "fiq status");
-	if (!ret) {
-		ret = gpio_direction_output(pdata->status_gpio, 0);
+	np = of_find_compatible_node(NULL, NULL, "ti,dm6441-gpio");
+	if (!np) {
+		dev_err(&pdev->dev, "GPIO controller not found\n");
+		return -EPROBE_DEFER;
 	}
-	if (ret < 0) {
+
+	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(np));
+	of_node_put(np);
+	if (!gdev)
+		return -EPROBE_DEFER;
+
+	status_desc = gpiochip_request_own_desc(gpio_device_get_chip(gdev),
+						pdata->status_gpio,
+						"fiq status", GPIO_ACTIVE_HIGH,
+						GPIOD_OUT_LOW);
+	gpio_device_put(gdev);
+	if (IS_ERR(status_desc)) {
+		ret = PTR_ERR(status_desc);
 		if (ret != -EPROBE_DEFER) {
 			dev_err(&pdev->dev,
 				"Unable to request GPIO %d, error %d\n",
@@ -878,7 +899,7 @@ static int legoev3_fiq_probe(struct platform_device *pdev)
 	}
 	legoev3_fiq_set_gpio(pdata->status_gpio, &fiq_data->status_gpio);
 
-	ret = gpio_to_irq(pdata->status_gpio);
+	ret = gpiod_to_irq(status_desc);
 	if (ret < 0) {
 		dev_err(&pdev->dev,
 			"Unable to get irq number for GPIO %d, error %d\n",
@@ -901,7 +922,7 @@ static int legoev3_fiq_probe(struct platform_device *pdev)
 
 err_claim_fiq:
 err_gpio_to_irq:
-	gpio_free(pdata->status_gpio);
+	gpiochip_free_own_desc(status_desc);
 
 	return ret;
 }
