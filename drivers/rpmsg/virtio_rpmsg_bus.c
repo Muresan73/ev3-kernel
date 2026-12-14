@@ -17,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/rpmsg.h>
 #include <linux/rpmsg/byteorder.h>
 #include <linux/rpmsg/ns.h>
@@ -844,6 +845,70 @@ static void rpmsg_virtio_del_ctrl_dev(struct rpmsg_device *rpdev_ctrl)
 	device_unregister(&rpdev_ctrl->dev);
 }
 
+/*
+ * The EV3 firmware describes its fixed rpmsg channels in the device tree.
+ * Create those channels directly instead of depending on a name service
+ * announcement from the PRU.
+ */
+static struct device_node *rpmsg_virtio_rproc_node(struct virtio_device *vdev)
+{
+	struct device *dev = vdev->dev.parent;
+
+	if (!dev)
+		return NULL;
+	dev = dev->parent;
+	if (!dev)
+		return NULL;
+	dev = dev->parent;
+	if (!dev)
+		return NULL;
+
+	return dev->of_node;
+}
+
+static void rpmsg_virtio_create_static_channels(struct virtproc_info *vrp)
+{
+	struct device_node *rproc_np = rpmsg_virtio_rproc_node(vrp->vdev);
+	struct device_node *vdevs;
+	struct rpmsg_channel_info chinfo;
+	const char *at;
+	size_t len;
+	u32 dst;
+
+	if (!rproc_np)
+		return;
+
+	vdevs = of_get_child_by_name(rproc_np, "vdevs");
+	if (!vdevs)
+		return;
+
+	for_each_child_of_node_scoped(vdevs, rpmsg_np) {
+		if (!of_device_is_compatible(rpmsg_np, "virtio,rpmsg"))
+			continue;
+
+		for_each_child_of_node_scoped(rpmsg_np, child) {
+			if (!of_device_is_compatible(child,
+					"ev3dev,ev3-pru-tacho"))
+				continue;
+
+			if (of_property_read_u32(child, "reg", &dst))
+				dst = 0;
+
+			at = strchr(child->name, '@');
+			len = at ? at - child->name : strlen(child->name);
+			len = min_t(size_t, len, RPMSG_NAME_SIZE - 1);
+
+			memset(&chinfo, 0, sizeof(chinfo));
+			memcpy(chinfo.name, child->name, len);
+			chinfo.src = RPMSG_ADDR_ANY;
+			chinfo.dst = dst;
+			__rpmsg_create_channel(vrp, &chinfo);
+		}
+	}
+
+	of_node_put(vdevs);
+}
+
 static int rpmsg_probe(struct virtio_device *vdev)
 {
 	struct virtqueue_info vqs_info[] = {
@@ -976,6 +1041,14 @@ static int rpmsg_probe(struct virtio_device *vdev)
 		virtqueue_notify(vrp->rvq);
 
 	dev_info(&vdev->dev, "rpmsg host is online\n");
+
+	/*
+	 * Create fixed DT-described channels after the host is ready and
+	 * has kicked the remote processor. Creating them before the kick
+	 * can deadlock when the remote driver waits for firmware that has
+	 * not started processing yet.
+	 */
+	rpmsg_virtio_create_static_channels(vrp);
 
 	return 0;
 

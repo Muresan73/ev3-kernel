@@ -575,6 +575,13 @@ int legoev3_fiq_request_port(enum legoev3_input_port_id port_id, int sda_pin,
 	legoev3_fiq_set_gpio(scl_pin, &data->gpio[FIQ_I2C_PIN_SCL]);
 	fiq_gpio_dir_out(&data->gpio[FIQ_I2C_PIN_SDA], true);
 	fiq_gpio_dir_out(&data->gpio[FIQ_I2C_PIN_SCL], true);
+	/*
+	 * The FIQ toggles this line to generate its own status IRQ, so it has
+	 * to be an output even though gpiolib refuses to lock output-flagged
+	 * lines as IRQ sources. The descriptor is requested with GPIOD_ASIS
+	 * to keep GPIOD_FLAG_IS_OUT clear, so set the direction directly.
+	 */
+	fiq_gpio_dir_out(&legoev3_fiq_data->status_gpio, false);
 
 	ret = request_irq(legoev3_fiq_data->status_gpio_irq,
 			  legoev3_fiq_gpio_irq_i2c_port_callback,
@@ -886,7 +893,7 @@ static int legoev3_fiq_probe(struct platform_device *pdev)
 	status_desc = gpiochip_request_own_desc(gpio_device_get_chip(gdev),
 						pdata->status_gpio,
 						"fiq status", GPIO_ACTIVE_HIGH,
-						GPIOD_OUT_LOW);
+						GPIOD_ASIS);
 	gpio_device_put(gdev);
 	if (IS_ERR(status_desc)) {
 		ret = PTR_ERR(status_desc);
