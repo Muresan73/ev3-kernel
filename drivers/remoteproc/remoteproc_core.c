@@ -346,12 +346,25 @@ int rproc_alloc_vring(struct rproc_vdev *rvdev, int i)
 			return -ENOMEM;
 	} else {
 		/* Register carveout in list */
-		mem = rproc_mem_entry_init(dev, NULL, 0,
-					   size, rsc->vring[i].da,
-					   rproc_alloc_carveout,
-					   rproc_release_carveout,
-					   "vdev%dvring%d",
-					   rvdev->index, i);
+		{
+			u32 da = rsc->vring[i].da;
+
+			/*
+			 * On systems without an IOMMU, vring buffers are allocated from
+			 * DMA memory and the remote processor must use that DMA address.
+			 * Ignore a firmware-requested fixed DA (legacy blobs often set
+			 * da=0) and publish the allocated DMA address instead.
+			 */
+			if (!rproc->domain)
+				da = FW_RSC_ADDR_ANY;
+
+			mem = rproc_mem_entry_init(dev, NULL, 0,
+						   size, da,
+						   rproc_alloc_carveout,
+						   rproc_release_carveout,
+						   "vdev%dvring%d",
+						   rvdev->index, i);
+		}
 		if (!mem) {
 			dev_err(dev, "Can't allocate memory entry structure\n");
 			return -ENOMEM;
@@ -1287,7 +1300,13 @@ static int rproc_start(struct rproc *rproc, const struct firmware *fw)
 	 */
 	loaded_table = rproc_find_loaded_rsc_table(rproc, fw);
 	if (loaded_table) {
-		memcpy(loaded_table, rproc->cached_table, rproc->table_sz);
+		/*
+		 * The resource table may live in I/O memory (e.g. on-chip PRU
+		 * IRAM). Use memcpy_toio() which is safe for both I/O and normal
+		 * memory mappings.
+		 */
+		memcpy_toio((void __iomem *)loaded_table, rproc->cached_table,
+			    rproc->table_sz);
 		rproc->table_ptr = loaded_table;
 	}
 
@@ -1429,6 +1448,31 @@ static int rproc_fw_boot(struct rproc *rproc, const struct firmware *fw)
 		dev_err(dev, "Failed to allocate associated carveouts: %d\n",
 			ret);
 		goto clean_up_resources;
+	}
+
+	/*
+	 * Make sure vring device addresses in the resource table reflect the
+	 * actual allocated carveout addresses before the remote processor is
+	 * started and before the table is copied to device memory.
+	 */
+	{
+		struct rproc_vdev *rvdev;
+
+		list_for_each_entry(rvdev, &rproc->rvdevs, node) {
+			struct fw_rsc_vdev *rsc;
+			int i;
+
+			rsc = (void *)rproc->table_ptr + rvdev->rsc_offset;
+			for (i = 0; i < rsc->num_of_vrings; i++) {
+				struct rproc_mem_entry *mem;
+
+				mem = rproc_find_carveout_by_name(rproc,
+								  "vdev%dvring%d",
+								  rvdev->index, i);
+				if (mem)
+					rsc->vring[i].da = mem->da;
+			}
+		}
 	}
 
 	ret = rproc_start(rproc, fw);
